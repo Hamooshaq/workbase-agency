@@ -1,0 +1,15 @@
+node_modules/
+.next/
+data/
+.env*
+!.env.example
+.vercel/
+*.tsbuildinfo
+.DS_Store
+.vercel
+
+# Browser testing artifacts
+.playwright-cli/
+output/
+playwright-report/
+test-results/

@@ -1,0 +1,65 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {handle} from '../lib/api.ts';
+import {closeDatabase} from '../lib/database.ts';
+test('private demo persistence, role enforcement, IDOR, invoices and failures',async()=>{
+ const folder=await mkdtemp(join(tmpdir(),'workbase-test-'));
+ delete process.env.DATABASE_URL;process.env.LOCAL_DATABASE_PATH=folder;
+ async function call(path:string,method='GET',body?:unknown,cookie=''){
+  return handle(new Request(`http://localhost/api/${path}`,{method,headers:{cookie,'content-type':'application/json'},body:body?JSON.stringify(body):undefined}),path.split('/'));
+ }
+ try{
+  const start=await call('demo','POST',{role:'owner'});assert.equal(start.status,201);
+  const a=start.headers.get('set-cookie')!.split(';')[0];
+  const first=await(await call('workspace','GET',undefined,a)).json();
+  assert.equal(first.projects.length,3);assert.equal(first.tasks.length,12);
+  const second=await call('demo','POST',{role:'owner'});const b=second.headers.get('set-cookie')!.split(';')[0];
+  assert.equal((await call(`projects/${first.projects[0].id}`,'GET',undefined,b)).status,404);
+  assert.equal((await call('workspace')).status,401);
+  const badInvoice=await call('invoices','POST',{project_id:first.projects[0].id,due_date:'2027-01-01',items:[{description:'Test',quantity:2,unit_price:100000}],tax_basis_points:1100},b);
+  assert.equal(badInvoice.status,404);
+  const invoice=await call('invoices','POST',{project_id:first.projects[0].id,due_date:'2027-01-01',total:1,items:[{description:'Design',quantity:2,unit_price:100000}],tax_basis_points:1100},a);
+  assert.equal(invoice.status,201);const inv=await invoice.json();
+  const persisted=await(await call(`invoices/${inv.id}`,'GET',undefined,a)).json();assert.equal(persisted.total,222000);
+  const task=first.tasks[0];const milestone=first.milestones[0];
+  assert.equal((await call(`tasks/${task.id}`,'PATCH',{status:'in_progress'},a)).status,200);
+  const moved=await(await call(`tasks/${task.id}`,'GET',undefined,a)).json();
+  assert.equal(moved.status,'in_progress');assert.equal(moved.due_date,task.due_date);
+  assert.equal((await call(`milestones/${milestone.id}`,'PATCH',{completed:!milestone.completed},a)).status,200);
+  const toggled=await(await call(`milestones/${milestone.id}`,'GET',undefined,a)).json();
+  assert.equal(toggled.completed,!milestone.completed);assert.equal(toggled.due_date,milestone.due_date);
+  assert.equal((await call(`milestones/${milestone.id}`,'PATCH',{completed:'true'},a)).status,400);
+  assert.equal((await call(`tasks/${task.id}`,'PATCH',{status:'done'},b)).status,404);
+  const edits={project_id:first.projects[0].id,due_date:'2027-01-02',items:[{description:'Revised design',quantity:3,unit_price:100000}],tax_basis_points:1000,total:1};
+  assert.equal((await call(`invoices/${inv.id}`,'PATCH',edits,b)).status,404);
+  assert.equal((await call(`invoices/${inv.id}`,'PATCH',{...edits,due_date:'2027-02-30'},a)).status,400);
+  assert.equal((await call(`invoices/${inv.id}`,'PATCH',edits,a)).status,200);
+  const updated=await(await call(`invoices/${inv.id}`,'GET',undefined,a)).json();
+  assert.equal(updated.total,330000);assert.equal(updated.number,persisted.number);assert.equal(updated.status,'draft');
+  const workspace=await(await call('workspace','GET',undefined,a)).json();
+  const items=workspace.invoice_items.filter((i:{invoice_id:string})=>i.invoice_id===inv.id);
+  assert.equal(items.length,1);assert.equal(items[0].description,'Revised design');
+  assert.equal((await call(`invoices/${inv.id}`,'PATCH',{status:'paid'},a)).status,409);
+  assert.equal((await call(`invoices/${inv.id}`,'PATCH',{status:'sent'},a)).status,200);
+  assert.equal((await call(`invoices/${inv.id}`,'PATCH',edits,a)).status,409);
+  const concurrent=await Promise.all([call(`invoices/${inv.id}`,'PATCH',{status:'paid'},a),call(`invoices/${inv.id}`,'PATCH',{status:'paid'},a)]);
+  assert.deepEqual(concurrent.map(r=>r.status).sort(),[200,409]);
+  assert.equal((await call(`invoices/${inv.id}`,'PATCH',edits,a)).status,409);
+  const manager=await call('demo','POST',{role:'manager'},a);const managerCookie=manager.headers.get('set-cookie')!.split(';')[0];
+  assert.equal((await call(`invoices/${inv.id}`,'PATCH',edits,managerCookie)).status,403);
+  const member=await call('demo','POST',{role:'member'},a);const m=member.headers.get('set-cookie')!.split(';')[0];
+  const memberData=await(await call('workspace','GET',undefined,m)).json();assert.equal(memberData.identity.workspace_id,first.identity.workspace_id);assert.equal(memberData.invoices,undefined);assert.equal(memberData.projects[0].budget,undefined);
+  assert.equal((await call('clients','POST',{name:'Denied'},m)).status,403);
+  assert.equal((await call(`invoices/${inv.id}`,'GET',undefined,m)).status,403);
+  const other=memberData.tasks.find((t:{assignee_id:string})=>t.assignee_id!==memberData.identity.id);
+  assert.equal((await call(`tasks/${other.id}`,'PATCH',{status:'done'},m)).status,403);
+  const assigned=memberData.tasks.find((t:{assignee_id:string})=>t.assignee_id===memberData.identity.id);
+  assert.equal((await call(`tasks/${assigned.id}`,'PATCH',{status:'done'},m)).status,200);
+  assert.equal((await call(`tasks/${assigned.id}`,'PATCH',{status:'done',title:'Unauthorized'},m)).status,403);
+  assert.equal((await call(`milestones/${milestone.id}`,'PATCH',{completed:false},m)).status,403);
+  process.env.DATABASE_DISABLED='1';assert.equal((await call('workspace','GET',undefined,a)).status,503);
+ }finally{delete process.env.DATABASE_DISABLED;await closeDatabase();await rm(folder,{recursive:true,force:true});}
+});
